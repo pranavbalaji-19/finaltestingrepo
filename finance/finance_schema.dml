@@ -1,0 +1,94 @@
+-- =============================================================================
+-- Ab Initio DML Schema File
+-- Project  : finance_gl_transform
+-- File     : finance_schema.dml
+-- Purpose  : Field type definitions for GL transformation and reconciliation
+--            graphs (gl_transform.xfr, gl_reconcile.pdl).
+-- =============================================================================
+
+-- Raw GL staging record from STG_GL_TRANSACTIONS
+define record stg_gl_record(
+    gl_txn_id           decimal(15,0),
+    entity_code         string(10),
+    ledger_id           decimal(8,0),
+    period_name         string(15),
+    period_year         decimal(4,0),
+    period_num          decimal(2,0),
+    account_code        string(25),
+    cost_centre_code    string(10),
+    debit_amount        decimal(20,4),
+    credit_amount       decimal(20,4),
+    net_amount          decimal(20,4),
+    currency_code       string(3),
+    exchange_rate       decimal(12,6),
+    functional_amount   decimal(20,4),
+    txn_date            date("YYYY-MM-DD"),
+    journal_type        string(20),
+    journal_source      string(30),
+    description         string(240)
+);
+
+-- Enriched GL record after account dimension join
+define record enriched_gl_record(
+    gl_txn_id           decimal(15,0),
+    entity_code         string(10),
+    period_name         string(15),
+    period_year         decimal(4,0),
+    period_num          decimal(2,0),
+    account_code        string(25),
+    account_name        string(200),
+    account_type        string(30),
+    account_subtype     string(30),
+    cost_centre_code    string(10),
+    cost_centre_name    string(100),
+    department_code     string(10),
+    debit_amount        decimal(20,4),
+    credit_amount       decimal(20,4),
+    net_amount          decimal(20,4),
+    functional_amount   decimal(20,4),
+    currency_code       string(3),
+    exchange_rate       decimal(12,6),
+    txn_date            date("YYYY-MM-DD"),
+    journal_type        string(20)
+);
+
+-- Aggregated GL period balance record
+define record gl_period_balance(
+    entity_code             string(10),
+    period_name             string(15),
+    period_year             decimal(4,0),
+    period_num              decimal(2,0),
+    account_code            string(25),
+    account_name            string(200),
+    account_type            string(30),
+    cost_centre_code        string(10),
+    opening_balance         decimal(20,4),
+    period_debits           decimal(20,4),
+    period_credits          decimal(20,4),
+    closing_balance         decimal(20,4),
+    functional_balance      decimal(20,4),
+    currency_code           string(3),
+    transaction_count       decimal(10,0)
+);
+
+-- Reconciliation output record
+define record recon_record(
+    entity_code             string(10),
+    period_name             string(15),
+    account_code            string(25),
+    gl_balance              decimal(20,4),
+    subledger_balance       decimal(20,4),
+    variance_amount         decimal(20,4),
+    variance_pct            decimal(10,6),
+    recon_status            string(20),
+    flagged_for_review      string(1)
+);
+
+-- Exchange rate lookup record
+define record exchange_rate_record(
+    period_name             string(15),
+    from_currency           string(3),
+    to_currency             string(3),
+    rate_type               string(10),
+    exchange_rate           decimal(12,6)
+);

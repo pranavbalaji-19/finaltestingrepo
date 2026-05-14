@@ -1,0 +1,260 @@
+-- =============================================================================
+-- Ab Initio Graph Definition (XFR)
+-- Project   : crm_customer_scoring
+-- Graph     : customer_transform.xfr
+-- Purpose   : Transforms staged customer data into scored, segmented records.
+--             Joins DW_OWNER.STG_CUSTOMER_SALES (cross-schema, retail domain),
+--             applies churn/CLV scoring, generates segment aggregates.
+--             Components: read_oracle, join, filter, reformat, rollup, write
+-- =============================================================================
+
+[graph]
+name = "customer_transform"
+description = "CRM customer scoring and segment aggregation"
+dml_file = "crm_schema.dml"
+parallelism = ${AB_PARALLELISM:-4}
+
+-- ============================================================
+-- COMPONENT 1: Read staged customer profiles
+-- Equivalent SQL: SELECT * FROM STG_CUSTOMER_PROFILE WHERE ...
+-- ============================================================
+[component "read_stg_customers"]
+type = "read_oracle"
+table = "STG_CUSTOMER_PROFILE"
+where_clause = "LOAD_DATE = TO_DATE('${RUN_DATE}','YYYY-MM-DD') AND ETL_STATUS = 'PENDING'"
+output_schema = "stg_customer_profile"
+fetch_size = 5000
+connection = "${ORA_CONNECT_STRING}"
+
+-- ============================================================
+-- COMPONENT 2: Read retail spend from DW_OWNER (cross-schema)
+-- Equivalent SQL: SELECT * FROM DW_OWNER.STG_CUSTOMER_SALES WHERE ...
+-- ============================================================
+[component "read_retail_spend"]
+type = "read_oracle"
+table = "DW_OWNER.STG_CUSTOMER_SALES"
+where_clause = "LOAD_DATE >= TO_DATE('${RUN_DATE}','YYYY-MM-DD') - 7"
+output_schema = "retail_spend_record"
+fetch_size = 5000
+connection = "${ORA_CONNECT_STRING}"
+
+-- ============================================================
+-- COMPONENT 3: Read campaign events
+-- ============================================================
+[component "read_campaign_events"]
+type = "read_oracle"
+table = "STG_CAMPAIGN_EVENTS"
+where_clause = "LOAD_DATE = TO_DATE('${RUN_DATE}','YYYY-MM-DD')"
+output_schema = "campaign_event_record"
+connection = "${ORA_CONNECT_STRING}"
+
+-- ============================================================
+-- COMPONENT 4: Rollup campaign events by customer
+-- Equivalent SQL: SELECT customer_id, COUNT(CASE WHEN event_type='CONVERTED'...) FROM...
+-- ============================================================
+[component "rollup_campaign_by_customer"]
+type = "rollup"
+input = "read_campaign_events.out"
+output = "campaign_summary"
+input_schema  = "campaign_event_record"
+
+group_by = "customer_id"
+
+aggregate = <<CAMPAIGN_ROLLUP
+    initialise:
+        out.customer_id          = in.customer_id;
+        out.campaign_conversions = 0;
+        out.campaign_opens       = 0;
+        out.total_revenue_attr   = 0.0;
+    aggregate:
+        out.campaign_conversions += (in.event_type EQ 'CONVERTED') ? 1 : 0;
+        out.campaign_opens       += (in.event_type EQ 'OPENED')    ? 1 : 0;
+        out.total_revenue_attr   += NVL(in.revenue_attributed, 0.0);
+CAMPAIGN_ROLLUP
+
+-- ============================================================
+-- COMPONENT 5: Join retail spend to customers
+-- Equivalent SQL: LEFT JOIN DW_OWNER.STG_CUSTOMER_SALES ON customer_id
+-- ============================================================
+[component "join_retail_spend"]
+type = "join"
+input[0] = "read_stg_customers.out"
+input[1] = "read_retail_spend.out"
+output[0] = "with_retail_data"
+output[1] = "no_retail_data"
+join_keys[0] = "customer_id"
+join_keys[1] = "customer_id"
+join_type = "left_outer"
+output_schema = "enriched_customer_record"
+
+merge_transform = <<RETAIL_JOIN
+    out.customer_id         = left.customer_id;
+    out.customer_code       = left.customer_code;
+    out.region_code         = left.region_code;
+    out.customer_segment    = left.customer_segment;
+    out.lifetime_value      = NVL(right.lifetime_value, 0.0);
+    out.total_retail_spend  = NVL(right.lifetime_value, 0.0);
+RETAIL_JOIN
+
+-- ============================================================
+-- COMPONENT 6: Join campaign data
+-- ============================================================
+[component "join_campaign_data"]
+type = "join"
+input[0] = "join_retail_spend.out[0]"
+input[1] = "rollup_campaign_by_customer.out"
+output[0] = "fully_enriched"
+join_keys[0] = "customer_id"
+join_keys[1] = "customer_id"
+join_type = "left_outer"
+output_schema = "enriched_customer_record"
+
+-- ============================================================
+-- COMPONENT 7: Reformat - Compute scores
+-- Composite score: (CLV*0.30) + ((1-churn)*0.25) + (engagement*0.20)
+--                 + (propensity*0.15) + (lifetime_value/10000*0.10)
+-- ============================================================
+[component "reformat_score_fields"]
+type = "reformat"
+input  = "join_campaign_data.out[0]"
+output = "scored_customers"
+input_schema  = "enriched_customer_record"
+output_schema = "enriched_customer_record"
+
+transform = <<SCORE_EXPR
+    -- Normalise lifetime value to 0-1 range
+    clv_norm = NVL(in.lifetime_value, 0.0) / max(10000.0, in.lifetime_value);
+
+    -- Churn risk: high LTV + recent purchase = low churn
+    churn_proxy = CASE
+        WHEN in.lifetime_value > 5000.0 THEN 0.1
+        WHEN in.lifetime_value > 1000.0 THEN 0.3
+        WHEN in.lifetime_value > 100.0  THEN 0.6
+        ELSE 0.85
+    END;
+
+    -- Engagement score: based on campaign opens ratio
+    engagement = NVL(in.campaign_conversions, 0) > 0 ? 0.8 : 0.2;
+
+    -- Propensity: campaign conversion rate
+    propensity = NVL(in.campaign_conversions, 0.0)
+                 / max(NVL(in.campaign_opens, 1.0), 1.0);
+
+    -- Composite score
+    out.clv_score            = clv_norm;
+    out.churn_risk_score     = churn_proxy;
+    out.engagement_score     = engagement;
+    out.propensity_score     = propensity;
+    out.composite_score      = (clv_norm * 0.30)
+                             + ((1.0 - churn_proxy) * 0.25)
+                             + (engagement * 0.20)
+                             + (propensity * 0.15)
+                             + (NVL(in.lifetime_value, 0.0) / 10000.0 * 0.10);
+
+    out.customer_id      = in.customer_id;
+    out.customer_code    = in.customer_code;
+    out.region_code      = in.region_code;
+    out.customer_segment = in.customer_segment;
+    out.lifetime_value   = in.lifetime_value;
+    out.total_retail_spend = in.total_retail_spend;
+
+    -- Segment code derived from composite score
+    out.segment_code = CASE
+        WHEN out.composite_score >= 0.8 THEN 'PLATINUM'
+        WHEN out.composite_score >= 0.6 THEN 'GOLD'
+        WHEN out.composite_score >= 0.4 THEN 'SILVER'
+        ELSE 'STANDARD'
+    END;
+SCORE_EXPR
+
+-- ============================================================
+-- COMPONENT 8: Filter high-churn / at-risk customers
+-- ============================================================
+[component "filter_churn_segments"]
+type = "filter"
+input  = "reformat_score_fields.out"
+output[0] = "normal_customers"
+output[1] = "at_risk_customers"
+
+filter_expression = <<CHURN_FILTER
+    out[0] = (churn_risk_score < 0.70);
+    out[1] = (churn_risk_score >= 0.70);
+CHURN_FILTER
+
+-- ============================================================
+-- COMPONENT 9: Rollup to segment summary
+-- ============================================================
+[component "rollup_segment_summary"]
+type = "rollup"
+input = "reformat_score_fields.out"
+output = "segment_aggregates"
+input_schema  = "enriched_customer_record"
+output_schema = "segment_aggregate_record"
+
+group_by = "segment_code, region_code"
+
+aggregate = <<SEG_ROLLUP
+    initialise:
+        out.segment_code       = in.segment_code;
+        out.region_code        = in.region_code;
+        out.customer_count     = 0;
+        out.avg_clv_score      = 0.0;
+        out.avg_churn_risk     = 0.0;
+        out.high_value_count   = 0;
+        out.at_risk_count      = 0;
+        out.total_retail_spend = 0.0;
+    aggregate:
+        out.customer_count     += 1;
+        out.avg_clv_score      += in.clv_score;
+        out.avg_churn_risk     += in.churn_risk_score;
+        out.high_value_count   += (in.clv_score > 0.8) ? 1 : 0;
+        out.at_risk_count      += (in.churn_risk_score > 0.7) ? 1 : 0;
+        out.total_retail_spend += NVL(in.total_retail_spend, 0.0);
+    finalise:
+        out.avg_clv_score  = out.avg_clv_score  / max(out.customer_count, 1);
+        out.avg_churn_risk = out.avg_churn_risk  / max(out.customer_count, 1);
+        out.summary_date   = "${RUN_DATE}";
+SEG_ROLLUP
+
+-- ============================================================
+-- COMPONENT 10: Write FACT_CUSTOMER_SCORES
+-- ============================================================
+[component "write_customer_scores"]
+type = "write_oracle"
+input = "reformat_score_fields.out"
+table = "FACT_CUSTOMER_SCORES"
+mode  = "insert_append"
+connection = "${ORA_CONNECT_STRING}"
+
+-- ============================================================
+-- COMPONENT 11: Write at-risk customers to alert file
+-- ============================================================
+[component "write_at_risk_file"]
+type = "write_file"
+input = "filter_churn_segments.out[1]"
+path  = "/opt/etl/alerts/crm_at_risk_${RUN_DATE}.dat"
+format = "delimited"
+delimiter = "|"
+
+-- ============================================================
+-- COMPONENT 12: Write segment summary
+-- ============================================================
+[component "write_segment_summary"]
+type = "write_oracle"
+input = "rollup_segment_summary.out"
+table = "FACT_CUSTOMER_SEGMENT_SUMMARY"
+mode  = "insert_append"
+connection = "${ORA_CONNECT_STRING}"
+
+[flow]
+read_stg_customers    -> join_retail_spend[0]
+read_retail_spend     -> join_retail_spend[1]
+read_campaign_events  -> rollup_campaign_by_customer
+join_retail_spend[0]  -> join_campaign_data[0]
+rollup_campaign_by_customer -> join_campaign_data[1]
+join_campaign_data[0] -> reformat_score_fields
+reformat_score_fields -> filter_churn_segments
+reformat_score_fields -> rollup_segment_summary
+filter_churn_segments[1] -> write_at_risk_file
+reformat_score_fields -> write_customer_scores
+rollup_segment_summary -> write_segment_summary

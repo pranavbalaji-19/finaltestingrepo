@@ -1,0 +1,154 @@
+-- =============================================================================
+-- Ab Initio PDL (Parallel Data Language) Graph
+-- Project   : finance_gl_transform
+-- Graph     : gl_reconcile.pdl
+-- Purpose   : Parallel sub-ledger reconciliation graph.
+--             Reads GL balances and sub-ledger data in parallel partitions,
+--             performs account-level variance calculations, and outputs
+--             FACT_PERIOD_RECONCILIATION records.
+--             Demonstrates PDL-level parallel execution (multi-partition).
+-- =============================================================================
+
+[graph]
+name        = "gl_reconcile"
+description = "Parallel GL vs sub-ledger reconciliation"
+dml_file    = "finance_schema.dml"
+type        = "PDL"
+num_partitions = ${AB_PARALLELISM:-4}
+
+-- ============================================================
+-- PDL STEP 1: Partition GL balances by account code hash
+-- Each partition handles a subset of accounts in parallel
+-- ============================================================
+[step "partition_gl_balances"]
+type       = "partition_by_key"
+input      = "FACT_GL_BALANCES"
+key_fields = "account_code"
+num_partitions = ${AB_PARALLELISM:-4}
+filter     = "period_name = '${PERIOD_NAME}' AND entity_code = '${ENTITY_CODE}'"
+schema     = "gl_period_balance"
+source     = "oracle"
+connection = "${ORA_CONNECT_STRING}"
+
+-- ============================================================
+-- PDL STEP 2: Partition sub-ledger by same account key
+-- Source: AR sub-ledger (SOURCE_FIN.AR_ACCOUNT_BALANCES)
+-- ============================================================
+[step "partition_subledger"]
+type       = "partition_by_key"
+key_fields = "account_code"
+num_partitions = ${AB_PARALLELISM:-4}
+schema     = "recon_record"
+source     = "oracle"
+connection = "${ORA_CONNECT_STRING}"
+query = <<SL_QUERY
+    SELECT account_code,
+           entity_code,
+           '${PERIOD_NAME}'          AS period_name,
+           SUM(debit_amount)         AS sl_debits,
+           SUM(credit_amount)        AS sl_credits,
+           SUM(debit_amount) - SUM(credit_amount) AS sl_net_balance
+    FROM   SOURCE_FIN.AR_ACCOUNT_BALANCES
+    WHERE  period_name  = '${PERIOD_NAME}'
+    AND    entity_code  = '${ENTITY_CODE}'
+    GROUP  BY account_code, entity_code
+SL_QUERY
+
+-- ============================================================
+-- PDL STEP 3 (per partition): Join GL to sub-ledger
+-- Equivalent SQL: LEFT JOIN on account_code within each partition
+-- ============================================================
+[step "join_gl_to_sl" parallel_for_each "partition_gl_balances"]
+type       = "join"
+input[0]   = "partition_gl_balances.partition[*]"
+input[1]   = "partition_subledger.partition[*]"
+output[0]  = "matched_accounts"
+output[1]  = "gl_only_accounts"   -- in GL but not in SL
+join_keys  = "account_code, entity_code"
+join_type  = "left_outer"
+output_schema = "recon_record"
+
+merge_transform = <<JOIN_TRANSFORM
+    out.entity_code          = left.entity_code;
+    out.period_name          = left.period_name;
+    out.account_code         = left.account_code;
+    out.gl_balance           = left.closing_balance;
+    out.subledger_balance    = NVL(right.sl_net_balance, 0.0);
+    out.variance_amount      = left.closing_balance - NVL(right.sl_net_balance, 0.0);
+    out.variance_pct         = CASE
+        WHEN ABS(left.closing_balance) > 0
+        THEN ABS(left.closing_balance - NVL(right.sl_net_balance, 0.0))
+             / ABS(left.closing_balance) * 100.0
+        ELSE 0.0
+    END;
+    out.recon_status = CASE
+        WHEN ABS(left.closing_balance - NVL(right.sl_net_balance, 0.0)) < 0.01
+        THEN 'MATCHED'
+        WHEN ABS(left.closing_balance - NVL(right.sl_net_balance, 0.0)) < 100.0
+        THEN 'UNDER_REVIEW'
+        ELSE 'UNMATCHED'
+    END;
+    out.flagged_for_review = CASE
+        WHEN ABS(out.variance_pct) > 5.0 THEN 'Y'
+        ELSE 'N'
+    END;
+JOIN_TRANSFORM
+
+-- ============================================================
+-- PDL STEP 4: Gather all partitions back together
+-- ============================================================
+[step "gather_recon_results"]
+type   = "gather"
+input  = "join_gl_to_sl.matched_accounts[*]"
+output = "all_recon_results"
+schema = "recon_record"
+
+-- ============================================================
+-- PDL STEP 5: Sort by variance amount descending for reporting
+-- Equivalent SQL: ORDER BY ABS(variance_amount) DESC
+-- ============================================================
+[step "sort_by_variance"]
+type       = "sort"
+input      = "gather_recon_results.out"
+sort_keys  = "-variance_amount"  -- minus = descending
+schema     = "recon_record"
+
+-- ============================================================
+-- PDL STEP 6: Write reconciliation results to Oracle
+-- ============================================================
+[step "write_recon_output"]
+type       = "write_oracle"
+input      = "sort_by_variance.out"
+table      = "FACT_PERIOD_RECONCILIATION"
+mode       = "insert_append"
+connection = "${ORA_CONNECT_STRING}"
+column_mapping = <<COL_MAP
+    entity_code       -> ENTITY_CODE
+    period_name       -> PERIOD_NAME
+    account_code      -> ACCOUNT_CODE
+    gl_balance        -> GL_BALANCE
+    subledger_balance -> SUB_LEDGER_BALANCE
+    variance_amount   -> VARIANCE_AMOUNT
+    variance_pct      -> VARIANCE_PCT
+    recon_status      -> RECON_STATUS
+COL_MAP
+
+-- ============================================================
+-- PDL STEP 7: Write flagged items to alert file
+-- ============================================================
+[step "write_flagged_items"]
+type      = "filter_then_write"
+input     = "sort_by_variance.out"
+filter    = "flagged_for_review EQ 'Y'"
+output    = "/opt/etl/alerts/finance_recon_flags_${ENTITY_CODE}_${PERIOD_NAME}.dat"
+format    = "delimited"
+delimiter = "|"
+schema    = "recon_record"
+
+[pdl_flow]
+partition_gl_balances  -> join_gl_to_sl[0]
+partition_subledger    -> join_gl_to_sl[1]
+join_gl_to_sl          -> gather_recon_results
+gather_recon_results   -> sort_by_variance
+sort_by_variance       -> write_recon_output
+sort_by_variance       -> write_flagged_items

@@ -1,0 +1,75 @@
+-- =============================================================================
+-- Ab Initio DML Schema File
+-- Project  : crm_customer_scoring
+-- File     : crm_schema.dml
+-- Purpose  : Field type definitions for CRM customer scoring and
+--            transformation graphs (customer_transform.xfr).
+-- =============================================================================
+
+-- Staged customer profile from STG_CUSTOMER_PROFILE
+define record stg_customer_profile(
+    customer_id         decimal(10,0),
+    customer_code       string(20),
+    first_name          string(100),
+    last_name           string(100),
+    email               string(200),
+    region_code         string(10),
+    customer_segment    string(30),
+    acquisition_channel string(30),
+    registration_date   date("YYYY-MM-DD"),
+    is_opted_in_email   string(1),
+    load_date           date("YYYY-MM-DD")
+);
+
+-- Campaign event record from STG_CAMPAIGN_EVENTS
+define record campaign_event_record(
+    event_id            decimal(15,0),
+    customer_id         decimal(10,0),
+    campaign_id         string(20),
+    campaign_name       string(200),
+    event_type          string(30),
+    event_date          date("YYYY-MM-DD"),
+    channel             string(20),
+    revenue_attributed  decimal(14,4)
+);
+
+-- Enriched customer record after all joins and scoring
+define record enriched_customer_record(
+    customer_id         decimal(10,0),
+    customer_code       string(20),
+    region_code         string(10),
+    customer_segment    string(30),
+    clv_score           decimal(12,4),
+    churn_risk_score    decimal(5,4),
+    propensity_score    decimal(5,4),
+    engagement_score    decimal(5,4),
+    composite_score     decimal(12,4),
+    lifetime_value      decimal(14,2),
+    total_retail_spend  decimal(18,4),
+    campaign_conversion decimal(5,4),
+    segment_code        string(30)
+);
+
+-- Aggregated segment summary record
+define record segment_aggregate_record(
+    segment_code        string(30),
+    region_code         string(10),
+    summary_date        date("YYYY-MM-DD"),
+    customer_count      decimal(10,0),
+    avg_clv_score       decimal(12,4),
+    avg_churn_risk      decimal(8,6),
+    high_value_count    decimal(10,0),
+    at_risk_count       decimal(10,0),
+    total_retail_spend  decimal(18,4)
+);
+
+-- Retail spend record from DW_OWNER.STG_CUSTOMER_SALES (cross-schema)
+define record retail_spend_record(
+    customer_id         decimal(10,0),
+    customer_code       string(20),
+    region_code         string(10),
+    loyalty_tier        string(20),
+    lifetime_value      decimal(14,2),
+    last_purchase_date  date("YYYY-MM-DD"),
+    load_date           date("YYYY-MM-DD")
+);

@@ -1,0 +1,133 @@
+{
+  "workflow": {
+    "name": "FINANCE_DAILY_WORKFLOW",
+    "type": "JOBP",
+    "client": "100",
+    "version": "2.0",
+    "description": "Daily GL transaction extract and staging load for all entities",
+    "category": "FINANCE_DAILY",
+    "priority": 60,
+    "schedule": {
+      "trigger_type": "TIME",
+      "time": "01:00",
+      "days": ["MON","TUE","WED","THU","FRI"],
+      "timezone": "Europe/London",
+      "exclude_calendars": ["PUBLIC_HOLIDAYS_UK"]
+    },
+    "sla_minutes": 120,
+    "variables": [
+      { "name": "PERIOD_DATE",   "type": "DATE",   "format": "YYYY-MM-DD", "value": "&$TODAY" },
+      { "name": "PERIOD_YEAR",   "type": "NUMBER", "value": "&$CURRENT_YEAR" },
+      { "name": "PERIOD_MONTH",  "type": "STRING", "value": "&$CURRENT_MONTH_NUM" },
+      { "name": "NOTIFY_EMAIL",  "type": "STRING", "value": "finance-etl@company.com" },
+      { "name": "RETRY_MAX",     "type": "NUMBER", "value": 3 },
+      { "name": "ALLOW_EMPTY",   "type": "STRING", "value": "N" }
+    ],
+    "jobs": [
+      {
+        "name": "FINANCE_DAILY_PRE_CHECK",
+        "task_id": 1,
+        "description": "Verify source GL system is accessible",
+        "agent": "ETL_AGENT_FINANCE_01",
+        "login": "ORACLE_FIN_LOGIN",
+        "command_type": "INLINE_SCRIPT",
+        "command": "sqlplus -s ${FIN_ORA_USER}/${FIN_ORA_PASS}@${FIN_ORA_SID} <<EOF\nSELECT 'DB_OK' FROM DUAL;\nEXIT;\nEOF",
+        "predecessors": [],
+        "on_success": ["FINANCE_DAILY_ACCT_LOAD", "FINANCE_DAILY_RATE_EXTRACT"],
+        "on_failure": { "action": "NOTIFY_AND_ABORT", "notify": "&NOTIFY_EMAIL" },
+        "retry": { "max_retries": 2, "wait_seconds": 60 }
+      },
+      {
+        "name": "FINANCE_DAILY_ACCT_LOAD",
+        "task_id": 2,
+        "description": "Daily refresh of account master dimension",
+        "agent": "ETL_AGENT_FINANCE_01",
+        "script": "run_account_load.ksh",
+        "script_args": "&PERIOD_DATE ALL ACCOUNT_ONLY",
+        "predecessors": [
+          { "job": "FINANCE_DAILY_PRE_CHECK", "condition": "SUCCESS" }
+        ],
+        "on_success": ["FINANCE_DAILY_GL_EXTRACT"],
+        "on_failure": { "action": "NOTIFY", "notify": "&NOTIFY_EMAIL", "then": "CONTINUE" },
+        "retry": { "max_retries": "&RETRY_MAX", "wait_seconds": 60 },
+        "timeout_minutes": 30
+      },
+      {
+        "name": "FINANCE_DAILY_RATE_EXTRACT",
+        "task_id": 3,
+        "description": "Extract daily exchange rates into STG_PERIOD_RATES",
+        "agent": "ETL_AGENT_FINANCE_01",
+        "command_type": "INLINE_SCRIPT",
+        "command": "sqlplus -s ${FIN_ORA_USER}/${FIN_ORA_PASS}@${FIN_ORA_SID} <<EOF\nDEFINE PERIOD_DATE = '&PERIOD_DATE'\nDEFINE PERIOD_YEAR = '&PERIOD_YEAR'\nDEFINE PERIOD_MONTH = '&PERIOD_MONTH'\n@/opt/etl/sqlplus/rate_extract.sql\nEXIT SQL.SQLCODE;\nEOF",
+        "predecessors": [
+          { "job": "FINANCE_DAILY_PRE_CHECK", "condition": "SUCCESS" }
+        ],
+        "on_success": ["FINANCE_DAILY_GL_EXTRACT"],
+        "on_failure": { "action": "NOTIFY", "notify": "&NOTIFY_EMAIL", "then": "CONTINUE" },
+        "timeout_minutes": 20
+      },
+      {
+        "name": "FINANCE_DAILY_GL_EXTRACT",
+        "task_id": 4,
+        "description": "Extract today GL journals from source into staging for all entities",
+        "agent": "ETL_AGENT_FINANCE_01",
+        "command_type": "INLINE_SCRIPT",
+        "command": "for ENTITY in UK_ENTITY DE_ENTITY FR_ENTITY; do\n  /opt/etl/scripts/run_gl_close.ksh &PERIOD_DATE ${ENTITY} N &\ndone\nwait",
+        "predecessors": [
+          { "job": "FINANCE_DAILY_ACCT_LOAD",    "condition": "SUCCESS_OR_WARNING" },
+          { "job": "FINANCE_DAILY_RATE_EXTRACT",  "condition": "SUCCESS_OR_WARNING" }
+        ],
+        "on_success": ["FINANCE_DAILY_GL_CLOSE"],
+        "on_failure": { "action": "NOTIFY_AND_ABORT", "notify": "&NOTIFY_EMAIL" },
+        "retry": { "max_retries": "&RETRY_MAX", "wait_seconds": 120 },
+        "timeout_minutes": 90
+      },
+      {
+        "name": "FINANCE_DAILY_GL_CLOSE",
+        "task_id": 5,
+        "description": "Publish GL close event for downstream consumers (sales domain, customer domain)",
+        "agent": "ETL_AGENT_FINANCE_01",
+        "command_type": "INLINE_SCRIPT",
+        "command": "echo '[FINANCE_DAILY_GL_CLOSE] Period=&PERIOD_DATE complete' >> /opt/etl/logs/finance/daily_audit.log\nuc4api publish_event FINANCE_GL_CLOSE_COMPLETE period=&PERIOD_DATE",
+        "predecessors": [
+          { "job": "FINANCE_DAILY_GL_EXTRACT", "condition": "SUCCESS" }
+        ],
+        "on_success": [],
+        "on_failure": { "action": "NOTIFY", "notify": "&NOTIFY_EMAIL" },
+        "published_events": [
+          { "name": "FINANCE_GL_CLOSE_COMPLETE", "value": "&PERIOD_DATE" }
+        ]
+      }
+    ],
+    "notifications": {
+      "on_failure": {
+        "recipients": ["finance-etl@company.com", "dw-alerts@company.com"],
+        "subject": "[CRITICAL] FINANCE_DAILY_WORKFLOW FAILED for &PERIOD_DATE"
+      },
+      "on_success": {
+        "recipients": ["finance-etl@company.com"],
+        "subject": "[OK] FINANCE_DAILY_WORKFLOW completed for &PERIOD_DATE"
+      },
+      "on_sla_breach": {
+        "recipients": ["dw-alerts@company.com"],
+        "subject": "[SLA] FINANCE_DAILY_WORKFLOW exceeded 2h SLA"
+      }
+    },
+    "cross_domain_dependencies": {
+      "consumed_by": [
+        {
+          "workflow": "RETAIL_DAILY_WORKFLOW",
+          "job": "RETAIL_PRODUCT_MASTER_LOAD",
+          "event": "FINANCE_GL_CLOSE_COMPLETE",
+          "domain": "sales"
+        },
+        {
+          "workflow": "CRM_WEEKLY_WORKFLOW",
+          "job": "CRM_CUSTOMER_SEGMENT_LOAD",
+          "event": "FINANCE_GL_CLOSE_COMPLETE",
+          "domain": "customer"
+        }
+      ]
+    }
+  }
+}

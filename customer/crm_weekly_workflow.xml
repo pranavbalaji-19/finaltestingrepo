@@ -1,0 +1,222 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Automic (UC4) Workflow Export
+    Workflow  : CRM_WEEKLY_WORKFLOW
+    System    : CRM Analytics ETL
+    Schedule  : Weekly, Sunday at 04:00 Europe/London
+    Owner     : CRM_ETL_TEAM
+    Version   : 2.3
+
+    Cross-pipeline dependencies:
+      - Waits on FINANCE_GL_CLOSE_COMPLETE (from finance/ pipeline)
+      - Waits on RETAIL_DAILY_COMPLETE (from sales/ pipeline)
+      - Reads DW_OWNER.STG_CUSTOMER_SALES (sales domain)
+      - Reads DW_OWNER.FACT_REGIONAL_SUMMARY (sales domain)
+      - Reads FINANCE_SCHEMA.FACT_PERIOD_RECONCILIATION (finance domain)
+-->
+<uc-export>
+<UC4_WORKFLOW name="CRM_WEEKLY_WORKFLOW" type="JOBP" system="UC4" client="100" version="2.3">
+
+    <HEADER>
+        <DESCRIPTION>Weekly CRM customer scoring and segmentation pipeline</DESCRIPTION>
+        <CATEGORY>CRM_WEEKLY</CATEGORY>
+        <PRIORITY>40</PRIORITY>
+        <MAX_PARALLEL_TASKS>5</MAX_PARALLEL_TASKS>
+        <CALENDAR>WEEKLY_SUNDAY</CALENDAR>
+        <SCHEDULE_TIME>04:00</SCHEDULE_TIME>
+        <TIMEZONE>Europe/London</TIMEZONE>
+        <SLA_MINUTES>300</SLA_MINUTES>
+    </HEADER>
+
+    <VARIABLES>
+        <VAR name="RUN_DATE"      type="DATE"   format="YYYY-MM-DD" value="&amp;$TODAY"/>
+        <VAR name="BATCH_SIZE"    type="NUMBER" value="5000"/>
+        <VAR name="NOTIFY_EMAIL"  type="STRING" value="crm-etl@company.com"/>
+        <VAR name="RETRY_MAX"     type="NUMBER" value="3"/>
+        <VAR name="ENV"           type="STRING" value="PROD"/>
+    </VARIABLES>
+
+    <!-- ============================================================
+         JOB 1: Wait for Finance GL Close event
+         Cross-pipeline: must wait for finance/finance_daily.json to publish
+         FINANCE_GL_CLOSE_COMPLETE before customer scores can reference
+         FACT_PERIOD_RECONCILIATION
+    ============================================================ -->
+    <JOB name="CRM_WAIT_FINANCE_EVENT" type="EVNT" task_id="1">
+        <DESCRIPTION>Wait for FINANCE_GL_CLOSE_COMPLETE event from finance pipeline</DESCRIPTION>
+        <EVENT_NAME>FINANCE_GL_CLOSE_COMPLETE</EVENT_NAME>
+        <EVENT_VALUE>&amp;RUN_DATE</EVENT_VALUE>
+        <PREDECESSORS/>
+        <ON_SUCCESS next_task="CRM_WAIT_RETAIL_EVENT"/>
+        <ON_FAILURE action="NOTIFY_AND_ABORT" notify="&amp;NOTIFY_EMAIL"/>
+        <TIMEOUT_MINUTES>240</TIMEOUT_MINUTES>
+    </JOB>
+
+    <!-- ============================================================
+         JOB 2: Wait for Retail Daily Complete event
+         Cross-pipeline: needed for DW_OWNER.STG_CUSTOMER_SALES and
+         DW_OWNER.FACT_REGIONAL_SUMMARY to be refreshed
+    ============================================================ -->
+    <JOB name="CRM_WAIT_RETAIL_EVENT" type="EVNT" task_id="2">
+        <DESCRIPTION>Wait for RETAIL_DAILY_COMPLETE event from sales pipeline</DESCRIPTION>
+        <EVENT_NAME>RETAIL_DAILY_COMPLETE</EVENT_NAME>
+        <EVENT_VALUE>&amp;RUN_DATE</EVENT_VALUE>
+        <PREDECESSORS>
+            <PREDECESSOR job="CRM_WAIT_FINANCE_EVENT" condition="SUCCESS"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="CRM_CUSTOMER_EXTRACT_VIP,CRM_CUSTOMER_EXTRACT_RETAIL,CRM_CUSTOMER_EXTRACT_WHOLESALE"/>
+        <ON_FAILURE action="NOTIFY" notify="&amp;NOTIFY_EMAIL" then="CONTINUE"/>
+        <!-- Retail event failure is non-blocking - CRM continues with existing data -->
+        <TIMEOUT_MINUTES>120</TIMEOUT_MINUTES>
+    </JOB>
+
+    <!-- ============================================================
+         JOBS 3a-3c: Customer segment extracts (parallel)
+    ============================================================ -->
+    <JOB name="CRM_CUSTOMER_EXTRACT_VIP" type="JOBS" task_id="3">
+        <DESCRIPTION>Extract and load VIP customer segment</DESCRIPTION>
+        <AGENT>ETL_AGENT_CRM_01</AGENT>
+        <SCRIPT_NAME>process_customer_data.ksh</SCRIPT_NAME>
+        <SCRIPT_ARGS>&amp;RUN_DATE VIP N</SCRIPT_ARGS>
+        <WORKING_DIR>/opt/etl/customer</WORKING_DIR>
+        <PREDECESSORS>
+            <PREDECESSOR job="CRM_WAIT_RETAIL_EVENT" condition="SUCCESS_OR_WARNING"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="CRM_ABINITIO_TRANSFORM"/>
+        <ON_FAILURE action="NOTIFY_AND_ABORT" notify="&amp;NOTIFY_EMAIL"/>
+        <RETRY max_retries="&amp;RETRY_MAX" wait_seconds="120"/>
+        <TIMEOUT_MINUTES>90</TIMEOUT_MINUTES>
+    </JOB>
+
+    <JOB name="CRM_CUSTOMER_EXTRACT_RETAIL" type="JOBS" task_id="4">
+        <DESCRIPTION>Extract and load RETAIL customer segment</DESCRIPTION>
+        <AGENT>ETL_AGENT_CRM_01</AGENT>
+        <SCRIPT_NAME>process_customer_data.ksh</SCRIPT_NAME>
+        <SCRIPT_ARGS>&amp;RUN_DATE RETAIL N</SCRIPT_ARGS>
+        <WORKING_DIR>/opt/etl/customer</WORKING_DIR>
+        <PREDECESSORS>
+            <PREDECESSOR job="CRM_WAIT_RETAIL_EVENT" condition="SUCCESS_OR_WARNING"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="CRM_ABINITIO_TRANSFORM"/>
+        <ON_FAILURE action="NOTIFY_AND_ABORT" notify="&amp;NOTIFY_EMAIL"/>
+        <RETRY max_retries="&amp;RETRY_MAX" wait_seconds="120"/>
+        <TIMEOUT_MINUTES>120</TIMEOUT_MINUTES>
+    </JOB>
+
+    <JOB name="CRM_CUSTOMER_EXTRACT_WHOLESALE" type="JOBS" task_id="5">
+        <DESCRIPTION>Extract and load WHOLESALE customer segment</DESCRIPTION>
+        <AGENT>ETL_AGENT_CRM_02</AGENT>
+        <SCRIPT_NAME>process_customer_data.ksh</SCRIPT_NAME>
+        <SCRIPT_ARGS>&amp;RUN_DATE WHOLESALE N</SCRIPT_ARGS>
+        <WORKING_DIR>/opt/etl/customer</WORKING_DIR>
+        <PREDECESSORS>
+            <PREDECESSOR job="CRM_WAIT_RETAIL_EVENT" condition="SUCCESS_OR_WARNING"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="CRM_ABINITIO_TRANSFORM"/>
+        <ON_FAILURE action="NOTIFY_AND_ABORT" notify="&amp;NOTIFY_EMAIL"/>
+        <RETRY max_retries="&amp;RETRY_MAX" wait_seconds="120"/>
+        <TIMEOUT_MINUTES>120</TIMEOUT_MINUTES>
+    </JOB>
+
+    <!-- ============================================================
+         JOB 4: Ab Initio Transform (waits for all segment extracts)
+    ============================================================ -->
+    <JOB name="CRM_ABINITIO_TRANSFORM" type="JOBS" task_id="6">
+        <DESCRIPTION>Run Ab Initio crm_customer_scoring.mp master program</DESCRIPTION>
+        <AGENT>ABINITIO_AGENT_CRM</AGENT>
+        <COMMAND type="AIR_COMMAND">
+            <![CDATA[
+            air sandbox run crm_customer_scoring/crm_customer_scoring.mp \
+                -param RUN_DATE=&RUN_DATE \
+                -param CUSTOMER_SEGMENT=ALL \
+                -param ORA_CONNECT_STRING=${CRM_ORA_CONNECT} \
+                -param AB_PARALLELISM=4
+            ]]>
+        </COMMAND>
+        <PREDECESSORS>
+            <PREDECESSOR job="CRM_CUSTOMER_EXTRACT_VIP"       condition="SUCCESS"/>
+            <PREDECESSOR job="CRM_CUSTOMER_EXTRACT_RETAIL"    condition="SUCCESS"/>
+            <PREDECESSOR job="CRM_CUSTOMER_EXTRACT_WHOLESALE" condition="SUCCESS"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="CRM_SPARK_SEGMENTATION,CRM_PYTHON_LINEAGE"/>
+        <ON_FAILURE action="NOTIFY_AND_ABORT" notify="&amp;NOTIFY_EMAIL"/>
+        <TIMEOUT_MINUTES>180</TIMEOUT_MINUTES>
+    </JOB>
+
+    <!-- ============================================================
+         JOBS 5a-5b: Spark segmentation + Python lineage (parallel)
+    ============================================================ -->
+    <JOB name="CRM_SPARK_SEGMENTATION" type="JOBS" task_id="7">
+        <DESCRIPTION>Spark customer segmentation job (customer_segmentation.scala)</DESCRIPTION>
+        <AGENT>SPARK_AGENT_CRM</AGENT>
+        <COMMAND type="SPARK_SUBMIT">
+            <![CDATA[
+            spark-submit \
+              --class com.company.crm.CustomerSegmentation \
+              --master yarn --deploy-mode cluster \
+              --num-executors 4 --executor-memory 4g \
+              /opt/spark/jobs/crm-assembly.jar \
+              --run-date &RUN_DATE \
+              --env &ENV
+            ]]>
+        </COMMAND>
+        <PREDECESSORS>
+            <PREDECESSOR job="CRM_ABINITIO_TRANSFORM" condition="SUCCESS"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="CRM_COMPLETION_NOTIFY"/>
+        <ON_FAILURE action="NOTIFY" notify="&amp;NOTIFY_EMAIL" then="ABORT"/>
+        <TIMEOUT_MINUTES>90</TIMEOUT_MINUTES>
+    </JOB>
+
+    <JOB name="CRM_PYTHON_LINEAGE" type="JOBS" task_id="8">
+        <DESCRIPTION>Python CRM lineage tracking (crm_lineage_tracker.py)</DESCRIPTION>
+        <AGENT>ETL_AGENT_CRM_01</AGENT>
+        <COMMAND type="PYTHON_SCRIPT">
+            <![CDATA[
+            python3 /opt/etl/customer/crm_lineage_tracker.py \
+                --run-date &RUN_DATE \
+                --env &ENV
+            ]]>
+        </COMMAND>
+        <PREDECESSORS>
+            <PREDECESSOR job="CRM_ABINITIO_TRANSFORM" condition="SUCCESS"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="CRM_COMPLETION_NOTIFY"/>
+        <ON_FAILURE action="NOTIFY" notify="&amp;NOTIFY_EMAIL" then="CONTINUE"/>
+        <TIMEOUT_MINUTES>30</TIMEOUT_MINUTES>
+    </JOB>
+
+    <!-- ============================================================
+         JOB 6: Completion notification
+    ============================================================ -->
+    <JOB name="CRM_COMPLETION_NOTIFY" type="JOBS" task_id="9">
+        <DESCRIPTION>Send CRM weekly completion notification</DESCRIPTION>
+        <AGENT>ETL_AGENT_CRM_01</AGENT>
+        <COMMAND type="INLINE_SCRIPT">
+            <![CDATA[
+            echo "CRM_WEEKLY_WORKFLOW completed for RUN_DATE=&RUN_DATE" | \
+                mailx -s "[CRM-OK] Weekly CRM Load &RUN_DATE" &NOTIFY_EMAIL
+            ]]>
+        </COMMAND>
+        <PREDECESSORS>
+            <PREDECESSOR job="CRM_SPARK_SEGMENTATION" condition="SUCCESS"/>
+            <PREDECESSOR job="CRM_PYTHON_LINEAGE"     condition="SUCCESS_OR_WARNING"/>
+        </PREDECESSORS>
+    </JOB>
+
+    <SCHEDULE>
+        <TRIGGER type="TIME" time="04:00" days="SUN" timezone="Europe/London"/>
+        <TRIGGER type="MANUAL"/>
+    </SCHEDULE>
+
+    <NOTIFICATIONS>
+        <ON_WORKFLOW_FAILURE recipients="crm-etl@company.com,dw-alerts@company.com"
+            subject="[CRITICAL] CRM_WEEKLY_WORKFLOW FAILED for &amp;RUN_DATE"/>
+        <ON_WORKFLOW_SUCCESS  recipients="crm-etl@company.com"
+            subject="[OK] CRM_WEEKLY_WORKFLOW completed for &amp;RUN_DATE"/>
+        <ON_SLA_BREACH        recipients="crm-etl@company.com,dw-alerts@company.com"
+            subject="[SLA] CRM_WEEKLY_WORKFLOW exceeding 5h window"/>
+    </NOTIFICATIONS>
+
+</UC4_WORKFLOW>
+</uc-export>

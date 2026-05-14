@@ -1,0 +1,250 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Automic (UC4) Workflow Export
+    Workflow  : FINANCE_MONTH_END_WORKFLOW
+    System    : Finance GL & Reconciliation ETL
+    Schedule  : Last business day of each month at 20:00
+    Owner     : FINANCE_ETL_TEAM
+    Version   : 4.1
+
+    Cross-domain dependencies:
+      - Successor: customer domain (CRM_WEEKLY_WORKFLOW) reads FACT_PERIOD_RECONCILIATION
+      - Successor: sales domain (RETAIL_DAILY_WORKFLOW) references this workflow's completion
+                   before final product price load
+      - Jobs in this workflow depend on sales domain for
+        shared customer financial data (STG_CUSTOMER_SALES)
+-->
+<uc-export>
+<UC4_WORKFLOW name="FINANCE_MONTH_END_WORKFLOW" type="JOBP" client="100" version="4.1">
+
+    <HEADER>
+        <DESCRIPTION>Month-end GL close: extract, dim load, period balance build, sub-ledger reconciliation</DESCRIPTION>
+        <CATEGORY>FINANCE_MONTH_END</CATEGORY>
+        <PRIORITY>80</PRIORITY>
+        <MAX_PARALLEL_TASKS>6</MAX_PARALLEL_TASKS>
+        <CALENDAR>LAST_BUSINESS_DAY_OF_MONTH</CALENDAR>
+        <SCHEDULE_TIME>20:00</SCHEDULE_TIME>
+        <TIMEZONE>Europe/London</TIMEZONE>
+        <SLA_MINUTES>480</SLA_MINUTES>
+    </HEADER>
+
+    <VARIABLES>
+        <VAR name="PERIOD_DATE"    type="DATE"   format="YYYY-MM-DD" value="&amp;$LAST_DAY_OF_PREV_MONTH"/>
+        <VAR name="PERIOD_NAME"    type="STRING" value="&amp;$PREV_MONTH_MON_YYYY"/>
+        <VAR name="FISCAL_YEAR"    type="NUMBER" value="&amp;$CURRENT_FISCAL_YEAR"/>
+        <VAR name="FORCE_CLOSE"    type="STRING" value="N"/>
+        <VAR name="NOTIFY_EMAIL"   type="STRING" value="finance-etl@company.com"/>
+        <VAR name="ENTITIES"       type="STRING" value="UK_ENTITY,DE_ENTITY,FR_ENTITY"/>
+        <VAR name="RETRY_MAX"      type="NUMBER" value="3"/>
+    </VARIABLES>
+
+    <!-- ============================================================
+         JOB 1: Pre-flight checks
+         No predecessors - first in chain
+    ============================================================ -->
+    <JOB name="FINANCE_PRE_FLIGHT" type="JOBS" task_id="1">
+        <DESCRIPTION>Verify source GL system availability, check period not already fully closed</DESCRIPTION>
+        <AGENT>ETL_AGENT_FINANCE_01</AGENT>
+        <COMMAND type="INLINE_SCRIPT">
+            <![CDATA[
+            sqlplus -s ${FIN_ORA_USER}/${FIN_ORA_PASS}@${FIN_ORA_SID} <<EOF
+              SELECT COUNT(*) FROM SOURCE_FIN.GL_JNL_LINES
+              WHERE PERIOD_NAME = '&PERIOD_NAME' AND STATUS = 'POSTED';
+              EXIT;
+EOF
+            ]]>
+        </COMMAND>
+        <PREDECESSORS/>
+        <ON_SUCCESS next_task="FINANCE_ACCOUNT_MASTER_LOAD,FINANCE_STG_GL_EXTRACT_UK,FINANCE_STG_GL_EXTRACT_DE,FINANCE_STG_GL_EXTRACT_FR"/>
+        <ON_FAILURE action="NOTIFY_AND_ABORT" notify="&amp;NOTIFY_EMAIL"/>
+    </JOB>
+
+    <!-- ============================================================
+         JOB 2: Account master dimension load
+    ============================================================ -->
+    <JOB name="FINANCE_ACCOUNT_MASTER_LOAD" type="JOBS" task_id="2">
+        <DESCRIPTION>Load account master SCD Type 2 and cost-centre dimensions</DESCRIPTION>
+        <AGENT>ETL_AGENT_FINANCE_01</AGENT>
+        <SCRIPT_NAME>run_account_load.ksh</SCRIPT_NAME>
+        <SCRIPT_ARGS>&amp;PERIOD_DATE ALL_ENTITIES ALL</SCRIPT_ARGS>
+        <PREDECESSORS>
+            <PREDECESSOR job="FINANCE_PRE_FLIGHT" condition="SUCCESS"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="FINANCE_PERIOD_CLOSE_UK,FINANCE_PERIOD_CLOSE_DE,FINANCE_PERIOD_CLOSE_FR"/>
+        <ON_FAILURE action="NOTIFY_AND_ABORT" notify="&amp;NOTIFY_EMAIL"/>
+        <RETRY max_retries="&amp;RETRY_MAX" wait_seconds="120"/>
+        <TIMEOUT_MINUTES>60</TIMEOUT_MINUTES>
+    </JOB>
+
+    <!-- ============================================================
+         JOBS 3a-3c: GL Extract per entity (parallel)
+    ============================================================ -->
+    <JOB name="FINANCE_STG_GL_EXTRACT_UK" type="JOBS" task_id="3">
+        <DESCRIPTION>Extract UK_ENTITY GL transactions into staging</DESCRIPTION>
+        <AGENT>ETL_AGENT_FINANCE_01</AGENT>
+        <SCRIPT_NAME>run_gl_close.ksh</SCRIPT_NAME>
+        <SCRIPT_ARGS>&amp;PERIOD_DATE UK_ENTITY &amp;FORCE_CLOSE</SCRIPT_ARGS>
+        <PREDECESSORS>
+            <PREDECESSOR job="FINANCE_PRE_FLIGHT" condition="SUCCESS"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="FINANCE_ABINITIO_GL_TRANSFORM"/>
+        <ON_FAILURE action="NOTIFY_AND_ABORT" notify="&amp;NOTIFY_EMAIL"/>
+        <RETRY max_retries="&amp;RETRY_MAX" wait_seconds="60"/>
+        <TIMEOUT_MINUTES>120</TIMEOUT_MINUTES>
+    </JOB>
+
+    <JOB name="FINANCE_STG_GL_EXTRACT_DE" type="JOBS" task_id="4">
+        <DESCRIPTION>Extract DE_ENTITY GL transactions into staging</DESCRIPTION>
+        <AGENT>ETL_AGENT_FINANCE_02</AGENT>
+        <SCRIPT_NAME>run_gl_close.ksh</SCRIPT_NAME>
+        <SCRIPT_ARGS>&amp;PERIOD_DATE DE_ENTITY &amp;FORCE_CLOSE</SCRIPT_ARGS>
+        <PREDECESSORS>
+            <PREDECESSOR job="FINANCE_PRE_FLIGHT" condition="SUCCESS"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="FINANCE_ABINITIO_GL_TRANSFORM"/>
+        <ON_FAILURE action="NOTIFY_AND_ABORT" notify="&amp;NOTIFY_EMAIL"/>
+        <RETRY max_retries="&amp;RETRY_MAX" wait_seconds="60"/>
+        <TIMEOUT_MINUTES>120</TIMEOUT_MINUTES>
+    </JOB>
+
+    <JOB name="FINANCE_STG_GL_EXTRACT_FR" type="JOBS" task_id="5">
+        <DESCRIPTION>Extract FR_ENTITY GL transactions into staging</DESCRIPTION>
+        <AGENT>ETL_AGENT_FINANCE_03</AGENT>
+        <SCRIPT_NAME>run_gl_close.ksh</SCRIPT_NAME>
+        <SCRIPT_ARGS>&amp;PERIOD_DATE FR_ENTITY &amp;FORCE_CLOSE</SCRIPT_ARGS>
+        <PREDECESSORS>
+            <PREDECESSOR job="FINANCE_PRE_FLIGHT" condition="SUCCESS"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="FINANCE_ABINITIO_GL_TRANSFORM"/>
+        <ON_FAILURE action="NOTIFY_AND_ABORT" notify="&amp;NOTIFY_EMAIL"/>
+        <RETRY max_retries="&amp;RETRY_MAX" wait_seconds="60"/>
+        <TIMEOUT_MINUTES>120</TIMEOUT_MINUTES>
+    </JOB>
+
+    <!-- ============================================================
+         JOB 4: Ab Initio GL Transform (waits for all entities + account dim)
+    ============================================================ -->
+    <JOB name="FINANCE_ABINITIO_GL_TRANSFORM" type="JOBS" task_id="6">
+        <DESCRIPTION>Run gl_transform.xfr Ab Initio graph for all entities</DESCRIPTION>
+        <AGENT>ABINITIO_AGENT_FINANCE</AGENT>
+        <COMMAND type="AIR_COMMAND">
+            <![CDATA[
+            air sandbox run finance_gl_transform/gl_transform.xfr \
+                -param PERIOD_NAME=&PERIOD_NAME \
+                -param ENTITY_CODE=ALL \
+                -param ORA_CONNECT_STRING=${FIN_ORA_CONNECT} \
+                -param AB_PARALLELISM=4
+            ]]>
+        </COMMAND>
+        <PREDECESSORS>
+            <PREDECESSOR job="FINANCE_ACCOUNT_MASTER_LOAD" condition="SUCCESS"/>
+            <PREDECESSOR job="FINANCE_STG_GL_EXTRACT_UK"   condition="SUCCESS"/>
+            <PREDECESSOR job="FINANCE_STG_GL_EXTRACT_DE"   condition="SUCCESS"/>
+            <PREDECESSOR job="FINANCE_STG_GL_EXTRACT_FR"   condition="SUCCESS"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="FINANCE_ABINITIO_RECONCILE,FINANCE_SPARK_GL_AGGREGATION"/>
+        <ON_FAILURE action="NOTIFY_AND_ABORT" notify="&amp;NOTIFY_EMAIL"/>
+        <TIMEOUT_MINUTES>180</TIMEOUT_MINUTES>
+    </JOB>
+
+    <!-- ============================================================
+         JOB 5a: Ab Initio PDL Reconciliation (parallel with Spark)
+    ============================================================ -->
+    <JOB name="FINANCE_ABINITIO_RECONCILE" type="JOBS" task_id="7">
+        <DESCRIPTION>Run gl_reconcile.pdl PDL graph for sub-ledger reconciliation</DESCRIPTION>
+        <AGENT>ABINITIO_AGENT_FINANCE</AGENT>
+        <COMMAND type="AIR_COMMAND">
+            <![CDATA[
+            air sandbox run finance_gl_transform/gl_reconcile.pdl \
+                -param PERIOD_NAME=&PERIOD_NAME \
+                -param ENTITY_CODE=ALL \
+                -param ORA_CONNECT_STRING=${FIN_ORA_CONNECT} \
+                -param AB_PARALLELISM=4
+            ]]>
+        </COMMAND>
+        <PREDECESSORS>
+            <PREDECESSOR job="FINANCE_ABINITIO_GL_TRANSFORM" condition="SUCCESS"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="FINANCE_DAILY_GL_CLOSE"/>
+        <ON_FAILURE action="NOTIFY" notify="&amp;NOTIFY_EMAIL" then="CONTINUE"/>
+        <TIMEOUT_MINUTES>120</TIMEOUT_MINUTES>
+    </JOB>
+
+    <!-- ============================================================
+         JOB 5b: Scala Spark - Account analytics (parallel with reconcile)
+    ============================================================ -->
+    <JOB name="FINANCE_SPARK_GL_AGGREGATION" type="JOBS" task_id="8">
+        <DESCRIPTION>Run PySpark GL aggregation job for analytical outputs</DESCRIPTION>
+        <AGENT>SPARK_AGENT_FINANCE</AGENT>
+        <COMMAND type="SPARK_SUBMIT">
+            <![CDATA[
+            spark-submit \
+              --master yarn --deploy-mode cluster \
+              --num-executors 6 --executor-memory 6g \
+              /opt/spark/jobs/finance-etl-assembly.jar \
+              --period-name &PERIOD_NAME \
+              --fiscal-year &FISCAL_YEAR
+            ]]>
+        </COMMAND>
+        <PREDECESSORS>
+            <PREDECESSOR job="FINANCE_ABINITIO_GL_TRANSFORM" condition="SUCCESS"/>
+        </PREDECESSORS>
+        <ON_SUCCESS next_task="FINANCE_DAILY_GL_CLOSE"/>
+        <ON_FAILURE action="NOTIFY" notify="&amp;NOTIFY_EMAIL" then="ABORT"/>
+        <TIMEOUT_MINUTES>90</TIMEOUT_MINUTES>
+    </JOB>
+
+    <!-- ============================================================
+         JOB 6: FINANCE_DAILY_GL_CLOSE
+         KEY JOB: consumed as cross-domain predecessor by:
+           - sales domain (RETAIL_DAILY_WORKFLOW / RETAIL_PRODUCT_MASTER_LOAD)
+           - customer domain (CRM_WEEKLY_WORKFLOW / CRM_CUSTOMER_SEGMENT_LOAD)
+    ============================================================ -->
+    <JOB name="FINANCE_DAILY_GL_CLOSE" type="JOBS" task_id="9">
+        <DESCRIPTION>Final GL close marker - publishes event consumed by sales and customer domain workflows</DESCRIPTION>
+        <AGENT>ETL_AGENT_FINANCE_01</AGENT>
+        <COMMAND type="INLINE_SCRIPT">
+            <![CDATA[
+            echo "[$(date)] FINANCE_DAILY_GL_CLOSE completed for PERIOD=&PERIOD_NAME" >> /opt/etl/logs/finance/close_audit.log
+            # Publish UC4 event for cross-domain consumers
+            uc4api publish_event FINANCE_GL_CLOSE_COMPLETE period=&PERIOD_NAME fiscal_year=&FISCAL_YEAR
+            ]]>
+        </COMMAND>
+        <PREDECESSORS>
+            <PREDECESSOR job="FINANCE_ABINITIO_RECONCILE"    condition="SUCCESS_OR_WARNING"/>
+            <PREDECESSOR job="FINANCE_SPARK_GL_AGGREGATION"  condition="SUCCESS"/>
+        </PREDECESSORS>
+        <PUBLISHED_EVENTS>
+            <EVENT name="FINANCE_GL_CLOSE_COMPLETE" value="&amp;PERIOD_NAME"/>
+        </PUBLISHED_EVENTS>
+    </JOB>
+
+    <!-- ============================================================
+         JOB 7: Period close notification
+    ============================================================ -->
+    <JOB name="FINANCE_PERIOD_CLOSE_NOTIFY" type="JOBS" task_id="10">
+        <DESCRIPTION>Send month-end close completion notification</DESCRIPTION>
+        <AGENT>ETL_AGENT_FINANCE_01</AGENT>
+        <COMMAND type="INLINE_SCRIPT">
+            <![CDATA[
+            echo "Month-end close complete: &PERIOD_NAME" | mailx -s "[FINANCE-OK] Month-End Close &PERIOD_NAME" &NOTIFY_EMAIL
+            ]]>
+        </COMMAND>
+        <PREDECESSORS>
+            <PREDECESSOR job="FINANCE_DAILY_GL_CLOSE" condition="SUCCESS"/>
+        </PREDECESSORS>
+    </JOB>
+
+    <SCHEDULE>
+        <TRIGGER type="CALENDAR" calendar="LAST_BUSINESS_DAY_OF_MONTH" time="20:00" timezone="Europe/London"/>
+        <TRIGGER type="MANUAL"/>
+    </SCHEDULE>
+
+    <NOTIFICATIONS>
+        <ON_WORKFLOW_FAILURE recipients="finance-etl@company.com,dw-alerts@company.com" subject="[CRITICAL] FINANCE_MONTH_END_WORKFLOW FAILED - &amp;PERIOD_NAME"/>
+        <ON_WORKFLOW_SUCCESS  recipients="finance-etl@company.com"                      subject="[OK] FINANCE_MONTH_END_WORKFLOW - &amp;PERIOD_NAME complete"/>
+        <ON_SLA_BREACH        recipients="finance-etl@company.com,dw-alerts@company.com" subject="[SLA] FINANCE_MONTH_END exceeding 8h window"/>
+    </NOTIFICATIONS>
+
+</UC4_WORKFLOW>
+</uc-export>

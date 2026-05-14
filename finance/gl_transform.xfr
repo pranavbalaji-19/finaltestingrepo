@@ -1,0 +1,235 @@
+-- =============================================================================
+-- Ab Initio Graph Definition (XFR)
+-- Project   : finance_gl_transform
+-- Graph     : gl_transform.xfr
+-- Purpose   : Transforms raw GL staging records into period balance summaries.
+--             Joins account dimension, applies FX conversion, rolls up balances.
+--             Components: Reformat=SELECT/CASE, Rollup=GROUP BY, Join=LEFT JOIN
+-- =============================================================================
+
+[graph]
+name = "gl_transform"
+description = "GL period balance transformation and enrichment"
+dml_file = "finance_schema.dml"
+parallelism = ${AB_PARALLELISM:-4}
+
+-- ============================================================
+-- COMPONENT 1: Read raw GL transactions from Oracle staging
+-- Equivalent SQL: SELECT * FROM STG_GL_TRANSACTIONS WHERE ...
+-- ============================================================
+[component "read_stg_gl"]
+type = "read_oracle"
+table = "STG_GL_TRANSACTIONS"
+where_clause = "PERIOD_NAME = '${PERIOD_NAME}' AND ENTITY_CODE = '${ENTITY_CODE}' AND ETL_STATUS = 'PENDING'"
+output_schema = "stg_gl_record"
+fetch_size = 5000
+connection = "${ORA_CONNECT_STRING}"
+
+-- ============================================================
+-- COMPONENT 2: Read Account Dimension lookup
+-- Equivalent SQL: SELECT * FROM DIM_ACCOUNT WHERE IS_CURRENT='Y'
+-- ============================================================
+[component "read_dim_account"]
+type = "read_oracle"
+table = "DIM_ACCOUNT"
+where_clause = "IS_CURRENT = 'Y' AND ENTITY_CODE = '${ENTITY_CODE}'"
+output_schema = "enriched_gl_record"
+connection = "${ORA_CONNECT_STRING}"
+
+-- ============================================================
+-- COMPONENT 3: Read Exchange Rates
+-- ============================================================
+[component "read_exchange_rates"]
+type = "read_oracle"
+table = "STG_PERIOD_RATES"
+where_clause = "PERIOD_NAME = '${PERIOD_NAME}' AND TO_CURRENCY = 'GBP'"
+output_schema = "exchange_rate_record"
+connection = "${ORA_CONNECT_STRING}"
+
+-- ============================================================
+-- COMPONENT 4: Reformat - Normalise and derive fields before join
+-- Equivalent SQL:
+--   SELECT gl_txn_id, entity_code, period_name,
+--          ABS(debit_amount) AS debit_amount,
+--          ABS(credit_amount) AS credit_amount,
+--          CASE WHEN journal_type IN ('MANUAL','ACCRUAL') THEN 'ADJUSTING'
+--               WHEN journal_type = 'REVERSAL' THEN 'REVERSING'
+--               ELSE 'STANDARD' END AS journal_category,
+--          UPPER(TRIM(account_code)) AS account_code, ...
+--   FROM stg_gl
+-- ============================================================
+[component "reformat_normalise"]
+type = "reformat"
+input  = "read_stg_gl.out"
+output = "normalised_gl"
+input_schema  = "stg_gl_record"
+output_schema = "stg_gl_record"
+
+transform = <<REFORMAT_EXPR
+    out.gl_txn_id        = in.gl_txn_id;
+    out.entity_code      = upper(trim(in.entity_code));
+    out.period_name      = in.period_name;
+    out.period_year      = in.period_year;
+    out.period_num       = in.period_num;
+    out.account_code     = upper(trim(in.account_code));
+    out.cost_centre_code = NVL(upper(trim(in.cost_centre_code)), 'DEFAULT');
+
+    -- Ensure positive amounts
+    out.debit_amount     = ABS(in.debit_amount);
+    out.credit_amount    = ABS(in.credit_amount);
+    out.net_amount       = in.net_amount;
+
+    -- FX: functional amount = txn amount * exchange_rate
+    -- Rate will be joined in next component; placeholder here
+    out.functional_amount = in.functional_amount;
+    out.currency_code    = NVL(in.currency_code, 'GBP');
+    out.exchange_rate    = NVL(in.exchange_rate, 1.0);
+
+    out.txn_date         = in.txn_date;
+    out.description      = in.description;
+
+    -- Journal type normalisation
+    out.journal_type = CASE in.journal_type
+        WHEN 'MANUAL'    THEN 'ADJUSTING'
+        WHEN 'ACCRUAL'   THEN 'ADJUSTING'
+        WHEN 'REVERSAL'  THEN 'REVERSING'
+        WHEN 'INTERCO'   THEN 'INTERCOMPANY'
+        ELSE 'STANDARD'
+    END;
+
+    out.journal_source = in.journal_source;
+REFORMAT_EXPR
+
+-- ============================================================
+-- COMPONENT 5: Join GL to Account Dimension
+-- Equivalent SQL: LEFT JOIN DIM_ACCOUNT ON account_code = account_code AND is_current='Y'
+-- ============================================================
+[component "join_account_dim"]
+type = "join"
+input[0] = "reformat_normalise.out"
+input[1] = "read_dim_account.out"
+output[0] = "joined_gl"
+output[1] = "unmatched_gl"
+join_keys[0] = "account_code, entity_code"
+join_keys[1] = "account_code, entity_code"
+join_type    = "left_outer"
+output_schema = "enriched_gl_record"
+
+merge_transform = <<JOIN_MERGE
+    out.gl_txn_id        = left.gl_txn_id;
+    out.entity_code      = left.entity_code;
+    out.period_name      = left.period_name;
+    out.period_year      = left.period_year;
+    out.period_num       = left.period_num;
+    out.account_code     = left.account_code;
+    out.account_name     = NVL(right.account_name, 'UNMAPPED');
+    out.account_type     = NVL(right.account_type, 'UNKNOWN');
+    out.account_subtype  = NVL(right.account_subtype, 'UNKNOWN');
+    out.cost_centre_code = left.cost_centre_code;
+    out.cost_centre_name = NVL(right.cost_centre_name, 'DEFAULT');
+    out.department_code  = NVL(right.department_code, 'NONE');
+    out.debit_amount     = left.debit_amount;
+    out.credit_amount    = left.credit_amount;
+    out.net_amount       = left.net_amount;
+    out.functional_amount= left.functional_amount;
+    out.currency_code    = left.currency_code;
+    out.exchange_rate    = left.exchange_rate;
+    out.txn_date         = left.txn_date;
+    out.journal_type     = left.journal_type;
+JOIN_MERGE
+
+-- ============================================================
+-- COMPONENT 6: Filter - Separate adjusting journals from standard
+-- Equivalent SQL: WHERE journal_type IN ('ADJUSTING','REVERSING') or = 'STANDARD'
+-- ============================================================
+[component "filter_by_journal_type"]
+type = "filter"
+input  = "join_account_dim.out[0]"
+output[0] = "standard_journals"
+output[1] = "adjusting_journals"
+
+filter_expression = <<FILTER_EXPR
+    out[0] = (journal_type EQ 'STANDARD') OR (journal_type EQ 'INTERCOMPANY');
+    out[1] = (journal_type EQ 'ADJUSTING') OR (journal_type EQ 'REVERSING');
+FILTER_EXPR
+
+-- ============================================================
+-- COMPONENT 7: Rollup - Aggregate to account/period level
+-- Equivalent SQL:
+--   SELECT entity_code, period_name, account_code, account_name,
+--          account_type, cost_centre_code,
+--          SUM(debit_amount) AS period_debits,
+--          SUM(credit_amount) AS period_credits,
+--          SUM(net_amount) AS closing_balance,
+--          SUM(functional_amount) AS functional_balance,
+--          COUNT(*) AS transaction_count
+--   FROM enriched_gl
+--   GROUP BY entity_code, period_name, account_code, account_name,
+--            account_type, cost_centre_code, currency_code
+-- ============================================================
+[component "rollup_period_balances"]
+type = "rollup"
+input  = "filter_by_journal_type.out[0]"
+output = "period_balance_summary"
+input_schema  = "enriched_gl_record"
+output_schema = "gl_period_balance"
+
+group_by = "entity_code, period_name, period_year, period_num, account_code, account_name, account_type, cost_centre_code, currency_code"
+
+aggregate = <<ROLLUP_EXPR
+    initialise:
+        out.entity_code      = in.entity_code;
+        out.period_name      = in.period_name;
+        out.period_year      = in.period_year;
+        out.period_num       = in.period_num;
+        out.account_code     = in.account_code;
+        out.account_name     = in.account_name;
+        out.account_type     = in.account_type;
+        out.cost_centre_code = in.cost_centre_code;
+        out.currency_code    = in.currency_code;
+        out.opening_balance  = 0.0;
+        out.period_debits    = 0.0;
+        out.period_credits   = 0.0;
+        out.closing_balance  = 0.0;
+        out.functional_balance = 0.0;
+        out.transaction_count  = 0;
+
+    aggregate:
+        out.period_debits     += in.debit_amount;
+        out.period_credits    += in.credit_amount;
+        out.closing_balance   += in.net_amount;
+        out.functional_balance+= in.functional_amount;
+        out.transaction_count += 1;
+
+    finalise:
+        out.closing_balance  = out.opening_balance + out.period_debits - out.period_credits;
+ROLLUP_EXPR
+
+-- ============================================================
+-- COMPONENT 8: Write to FACT_GL_BALANCES
+-- ============================================================
+[component "write_fact_gl_balances"]
+type = "write_oracle"
+input  = "rollup_period_balances.out"
+table  = "FACT_GL_BALANCES"
+mode   = "insert_append"
+connection = "${ORA_CONNECT_STRING}"
+
+-- ============================================================
+-- COMPONENT 9: Write unmatched GL lines to error output
+-- ============================================================
+[component "write_unmatched_gl"]
+type = "write_file"
+input  = "join_account_dim.out[1]"
+path   = "/opt/etl/errors/finance_unmatched_gl_${ENTITY_CODE}_${PERIOD_NAME}.dat"
+format = "delimited"
+delimiter = "|"
+
+[flow]
+read_stg_gl           -> reformat_normalise
+read_dim_account      -> join_account_dim[1]
+reformat_normalise    -> join_account_dim[0]
+join_account_dim[0]   -> filter_by_journal_type
+join_account_dim[1]   -> write_unmatched_gl
+filter_by_journal_type[0] -> rollup_period_balances
+rollup_period_balances -> write_fact_gl_balances
